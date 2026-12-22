@@ -31,7 +31,6 @@ Value bina quotes ke likhein. Key/token kabhi code ya GitHub me na daalein.
 | Key | Example | Note |
 |---|---|---|
 | BOT_TOKEN | `123456:AA...` | BotFather wala |
-| ALLOWED_CHAT_ID | `-1001234567890` | neeche "Chat ID" dekhein |
 | PYTHON_VERSION | `3.12.8` | Render ke liye |
 
 `WEBHOOK_URL` Render par khali chhod sakte hain (apne aap service URL le leta hai).
@@ -60,19 +59,17 @@ Ek aur vendor jodna ho: `AI_PROVIDERS` me naam add karein (jaise `myvendor`) aur
 | MAX_STRIKES | `3` | |
 | STRIKE_ACTION | `mute` | ya `ban` |
 | MUTE_MINUTES | `60` | |
-| VIP_USERS | (khali) | `{"123456789":"Owner","987654321":"VIP Trader"}` |
+| OWNER_ID | (khali) | aapki numeric Telegram ID; username se zyada safe |
 | MORNING_TIME / AFTERNOON_TIME / EVENING_TIME | `09:00` / `14:00` / `20:00` | `off` se band |
 | PRE_EVENT_HOURS | `6` | CPI/FOMC se kitne ghante pehle |
 | EXTRA_EVENTS | (khali) | `2028-01-12 CPI,2028-01-26 FOMC` |
 | AI_COOLDOWN_SECONDS | `10` | per user, admins exempt |
 | WEBHOOK_SECRET | token se auto | sirf A-Z a-z 0-9 _ - |
 
-VIP_USERS me **numeric ID** use karein; `@username` badal sakta hai aur koi aur le sakta hai.
-ID jaanne ke liye user group me `/me` bheje.
-
-## Chat ID kaise nikalein
-Pehle `ALLOWED_CHAT_ID=0` rakhkar deploy karein, group me koi message bhejein, Render **Logs** me
-`Ignored chat id=-100...` dikhega. Woh ID set karke save karein.
+## Group lock
+Bot sirf us group me chalta hai jiska **creator** `@Rohit33_33` (ya `OWNER_ID`) hai.
+Kisi aur group me add hone par wahan se nikal jata hai. Restart ke baad group me ek message aane
+tak scheduled posts nahi jate.
 
 ## Commands
 `/ask`, `/search`, `/price`, `/me`, `/help`, @mention ya bot ke message par reply.
