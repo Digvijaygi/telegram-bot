@@ -36,19 +36,8 @@ def csv(value):
     return [x.strip() for x in value.split(",") if x.strip()]
 
 
-def parse_vips(raw):
-    """JSON {"123":"Owner","@name":"VIP"} or "123:Owner,@name:VIP"."""
-    if not raw:
-        return {}
-    if raw.startswith("{"):
-        pairs = json.loads(raw).items()
-    else:
-        pairs = [p.split(":", 1) for p in csv(raw) if ":" in p]
-    return {str(k).strip().lstrip("@").lower(): str(v).strip() for k, v in pairs}
-
-
 BOT_TOKEN = env("BOT_TOKEN")
-ALLOWED_CHAT_ID = int(env("ALLOWED_CHAT_ID", "0"))
+chat_id = 0  # found automatically: the group whose creator is the owner
 WEBHOOK_URL = env("WEBHOOK_URL", env("RENDER_EXTERNAL_URL")).rstrip("/")
 WEBHOOK_SECRET = env("WEBHOOK_SECRET") or hashlib.sha256(("wh:" + BOT_TOKEN).encode()).hexdigest()
 PORT = int(env("PORT", "10000"))
@@ -58,7 +47,6 @@ ALLOWED_DOMAINS = {d.lower().removeprefix("www.") for d in csv(env("ALLOWED_DOMA
 MAX_STRIKES = max(1, int(env("MAX_STRIKES", "3")))
 STRIKE_ACTION = env("STRIKE_ACTION", "mute").lower()  # mute | ban
 MUTE_MINUTES = int(env("MUTE_MINUTES", "60"))
-VIP_USERS = parse_vips(env("VIP_USERS"))
 COOLDOWN = int(env("AI_COOLDOWN_SECONDS", "10"))
 PRE_EVENT_HOURS = float(env("PRE_EVENT_HOURS", "6"))
 AI_PROVIDERS = csv(env("AI_PROVIDERS", "gemini,openrouter,groq,custom").lower())
@@ -85,7 +73,7 @@ BENEFITS = "✅ Free Funded Account Updates\n✅ Competitions & Rewards\n✅ Exc
 ABOUT = f"{GROUP_NAME}\n\n📢 Channel: {CHANNEL_URL}\n{CONTACTS}\n\nYahan milta hai:\n{BENEFITS}"
 # Exact links that are allowed even though their domain is not (never allow all of t.me)
 ALLOWED_LINKS = ["t.me/freefundedcodes"] + csv(env("ALLOWED_LINKS"))
-VIP_USERS = {OWNER[1:].lower(): "Group Owner", ADMIN[1:].lower(): "Group Admin", **VIP_USERS}
+OWNER_ID = int(env("OWNER_ID", "0"))  # optional; safer than username
 
 # ---------------------------------------------------------------- in-memory state (reset on restart)
 strikes: dict[int, int] = defaultdict(int)
@@ -183,14 +171,22 @@ def system_prompt(extra=""):
 
 
 # ---------------------------------------------------------------- helpers
-def role_of(user: User):
-    return VIP_USERS.get(str(user.id)) or VIP_USERS.get((user.username or "").lower())
+def role_of(member):
+    if not member:
+        return "Member"
+    return "Group Owner" if member.status == "creator" else "Group Admin"
+
+
+def is_owner(user: User) -> bool:
+    if OWNER_ID:
+        return user.id == OWNER_ID
+    return (user.username or "").lower() == OWNER[1:].lower()
 
 
 async def admins(context) -> dict:
     if time.monotonic() - admin_cache["at"] > 300:
         try:
-            members = await context.bot.get_chat_administrators(ALLOWED_CHAT_ID)
+            members = await context.bot.get_chat_administrators(chat_id)
             admin_cache.update(at=time.monotonic(), members={m.user.id: m for m in members})
         except TelegramError as exc:
             log.error("Cannot fetch admins: %s", exc)
@@ -200,14 +196,14 @@ async def admins(context) -> dict:
 async def is_admin(update: Update, context) -> bool:
     msg = update.effective_message
     if msg.sender_chat:  # anonymous admin posts as the group itself
-        return msg.sender_chat.id == ALLOWED_CHAT_ID
+        return msg.sender_chat.id == chat_id
     return update.effective_user.id in await admins(context)
 
 
 async def say(context, text: str, reply_to: int | None = None):
     for i in range(0, len(text), 4000):
         await context.bot.send_message(
-            ALLOWED_CHAT_ID, text[i:i + 4000], link_preview_options=LinkPreviewOptions(is_disabled=True),
+            chat_id, text[i:i + 4000], link_preview_options=LinkPreviewOptions(is_disabled=True),
             reply_to_message_id=reply_to if i == 0 else None, allow_sending_without_reply=True)
 
 
@@ -248,12 +244,12 @@ async def add_strike(context, user_id: int, name: str, reason: str):
         return
     try:
         if STRIKE_ACTION == "ban":
-            await context.bot.ban_chat_member(ALLOWED_CHAT_ID, user_id)
+            await context.bot.ban_chat_member(chat_id, user_id)
             done = "ban"
         else:
             until = datetime.now(TZ) + timedelta(minutes=MUTE_MINUTES)
             await context.bot.restrict_chat_member(
-                ALLOWED_CHAT_ID, user_id, ChatPermissions.no_permissions(), until_date=until)
+                chat_id, user_id, ChatPermissions.no_permissions(), until_date=until)
             done = f"{MUTE_MINUTES} min mute"
         strikes.pop(user_id, None)
         await say(context, f"🚫 {name}: {reason}. {MAX_STRIKES} strikes, {done}.")
@@ -263,10 +259,34 @@ async def add_strike(context, user_id: int, name: str, reason: str):
 
 # ---------------------------------------------------------------- gatekeeping & link filter
 async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    if not chat or chat.id != ALLOWED_CHAT_ID:
-        if chat:
-            log.warning("Ignored chat id=%s type=%s", chat.id, chat.type)
+    """Accept only a group created by the owner; leave every other group."""
+    global chat_id
+    chat, msg = update.effective_chat, update.effective_message
+    if not chat or chat.type not in ("group", "supergroup"):
+        raise ApplicationHandlerStop
+    if msg and msg.migrate_to_chat_id:  # group upgraded to supergroup: id changes
+        if chat.id == chat_id:
+            chat_id = 0
+        raise ApplicationHandlerStop
+    if chat.id != chat_id:
+        try:
+            members = await context.bot.get_chat_administrators(chat.id)
+        except TelegramError as exc:
+            log.warning("Cannot verify chat %s: %s", chat.id, exc)
+            raise ApplicationHandlerStop
+        if not any(m.status == "creator" and is_owner(m.user) for m in members):
+            log.warning("Leaving chat %s: owner is not %s", chat.id, OWNER)
+            try:
+                await context.bot.leave_chat(chat.id)
+            except TelegramError as exc:
+                log.warning("Leave failed: %s", exc)
+            raise ApplicationHandlerStop
+        if chat_id:  # already serving another group of the owner
+            raise ApplicationHandlerStop
+        chat_id = chat.id
+        admin_cache["at"] = float("-inf")
+        log.info("Locked to group %s", chat.id)
+    if update.my_chat_member:
         raise ApplicationHandlerStop
     user = update.effective_user
     if user and user.username:
@@ -317,7 +337,7 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         me = members.get(update.effective_user.id)
         if not me or not (me.status == "creator" or getattr(me, "can_restrict_members", False)):
             return await msg.reply_text("Ye command sirf ban/mute permission wale admins ke liye hai.")
-    elif msg.sender_chat.id != ALLOWED_CHAT_ID:
+    elif msg.sender_chat.id != chat_id:
         return
     uid, name, rest = find_target(update, context.args)
     if not uid:
@@ -327,22 +347,22 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await msg.reply_text("Admins aur bot par action nahi ho sakta.")
     try:
         if action == "ban":
-            await bot.ban_chat_member(ALLOWED_CHAT_ID, uid)
+            await bot.ban_chat_member(chat_id, uid)
             await say(context, f"🔨 {name} ban ho gaya.")
         elif action == "unban":
-            await bot.unban_chat_member(ALLOWED_CHAT_ID, uid, only_if_banned=True)
+            await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
             strikes.pop(uid, None)
             await say(context, f"✅ {name} unban ho gaya, strikes reset.")
         elif action == "mute":  # /mute 30m | 2h | 1d
             m = re.fullmatch(r"(\d+)([mhd]?)", rest[0].lower()) if rest else None
             mins = int(m[1]) * {"": 1, "m": 1, "h": 60, "d": 1440}[m[2]] if m else MUTE_MINUTES
             mins = min(max(mins, 1), 525_000)
-            await bot.restrict_chat_member(ALLOWED_CHAT_ID, uid, ChatPermissions.no_permissions(),
+            await bot.restrict_chat_member(chat_id, uid, ChatPermissions.no_permissions(),
                                            until_date=datetime.now(TZ) + timedelta(minutes=mins))
             await say(context, f"🔇 {name} {mins} minute ke liye mute.")
         elif action == "unmute":
-            chat = await bot.get_chat(ALLOWED_CHAT_ID)
-            await bot.restrict_chat_member(ALLOWED_CHAT_ID, uid, chat.permissions)
+            chat = await bot.get_chat(chat_id)
+            await bot.restrict_chat_member(chat_id, uid, chat.permissions)
             await say(context, f"🔊 {name} unmute ho gaya.")
         elif action == "warn":
             await add_strike(context, uid, name, " ".join(rest) or "admin warning")
@@ -362,7 +382,7 @@ async def answer(update: Update, context, question: str, require_search=False):
     anon = bool(msg.sender_chat)
     sender = {"user_id": None if anon else user.id, "username": None if anon else user.username,
               "name": msg.sender_chat.title if anon else user.full_name[:64],
-              "is_admin": admin, "role": None if anon else role_of(user)}
+              "is_admin": admin, "role": None if anon else role_of((await admins(context)).get(user.id))}
     reply = msg.reply_to_message
     quoted = ""
     if reply and (reply.text or reply.caption):
@@ -372,7 +392,7 @@ async def answer(update: Update, context, question: str, require_search=False):
               f"{quoted}\n\nMESSAGE: {question[:2000]}")
     extra = (f"SENDER: {json.dumps(sender, ensure_ascii=False)}. Address them by first name and adapt "
              "your tone to their role.")
-    await context.bot.send_chat_action(ALLOWED_CHAT_ID, "typing")
+    await context.bot.send_chat_action(chat_id, "typing")
     text = await ai.ask(system_prompt(extra), prompt, require_search=require_search)
     if not text:
         text = "Abhi AI/search available nahi hai. Thodi der baad try karein."
@@ -448,7 +468,7 @@ async def me_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(
         f"Name: {user.full_name}\nUsername: @{user.username or '-'}\nID: {user.id}\n"
         f"Admin: {'haan' if await is_admin(update, context) else 'nahi'}\n"
-        f"Role: {role_of(user) or 'Member'}\nStrikes: {strikes.get(user.id, 0)}/{MAX_STRIKES}")
+        f"Role: {role_of((await admins(context)).get(user.id))}\nStrikes: {strikes.get(user.id, 0)}/{MAX_STRIKES}")
 
 
 # ---------------------------------------------------------------- group features
@@ -471,11 +491,11 @@ async def welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if last_welcome["id"]:  # keep the group clean: only one welcome at a time
         try:
-            await context.bot.delete_message(ALLOWED_CHAT_ID, last_welcome["id"])
+            await context.bot.delete_message(chat_id, last_welcome["id"])
         except TelegramError:
             pass
     sent = await context.bot.send_message(
-        ALLOWED_CHAT_ID, f"👋 Welcome {', '.join(names)}!\n\n{ABOUT}\n\n{RULES}",
+        chat_id, f"👋 Welcome {', '.join(names)}!\n\n{ABOUT}\n\n{RULES}",
         link_preview_options=LinkPreviewOptions(is_disabled=True))
     last_welcome["id"] = sent.message_id
 
@@ -493,6 +513,8 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- scheduled digests
 async def digest(context: ContextTypes.DEFAULT_TYPE):
+    if not chat_id:
+        return log.warning("Digest skipped: group not seen since restart")
     label = context.job.data
     text = await ai.ask(
         system_prompt(),
@@ -506,6 +528,8 @@ async def digest(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def event_alert(context: ContextTypes.DEFAULT_TYPE):
+    if not chat_id:
+        return log.warning("Alert skipped: group not seen since restart")
     kind, when = context.job.data
     local = when.astimezone(TZ)
     text = await ai.ask(
@@ -595,7 +619,7 @@ async def main():
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", PORT).start()
         await app.bot.set_webhook(f"{WEBHOOK_URL}/telegram", secret_token=WEBHOOK_SECRET,
-                                  allowed_updates=["message", "edited_message"])
+                                  allowed_updates=["message", "edited_message", "my_chat_member"])
         log.info("Running on port %s, %d AI slot(s)", PORT, len(ai.slots))
         await stop.wait()
         # Webhook is intentionally kept: a new Render instance may already be using it.
