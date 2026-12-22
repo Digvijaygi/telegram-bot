@@ -80,6 +80,13 @@ Admin: `/warn` `/mute 30m|2h|1d` `/unmute` `/ban` `/unban` (reply, user ID ya @u
 - Group details `bot.py` ke "group info" section me hain; badalne ke liye wahi edit karke redeploy karein.
 - `t.me/freefundedcodes` allowed hai, baaki t.me links delete honge. Aur exact links: `ALLOWED_LINKS=t.me/abc,t.me/xyz`.
 
+## AI jawab na de to
+Group me admin `/aicheck` bheje: har provider ka ✅/❌ aur error dikhega.
+
+## DM aur replies
+Private chat me koi bhi bot se baat kar sakta hai (`DM_DAILY_LIMIT`, default 30 per user).
+Group me @mention/reply par jawab; har message par chahiye to `GROUP_REPLY=all`.
+
 ## Limitations
 - Restart/redeploy par strikes, chat context aur username map reset ho jate hain.
 - Restart ke waqt jo scheduled time nikal gaya, woh digest dobara nahi aata.
