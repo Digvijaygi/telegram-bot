@@ -105,23 +105,50 @@ class AI:
                     self.slots.append((name, key, env(f"{prefix}_MODEL"), False))
         self.http = httpx.AsyncClient(timeout=60)
 
+    async def _call(self, name, client, model, system, prompt, search):
+        if name == "gemini":
+            return await self._gemini(client, model, system, prompt, search)
+        return await self._openai(name, client, model, system, prompt, search)
+
     async def ask(self, system: str, prompt: str, search: bool = True, require_search: bool = False) -> str:
-        for name, client, model, can_search in self.slots:
-            if require_search and not can_search:
-                continue
-            try:
-                if name == "gemini":
-                    text, sources = await self._gemini(client, model, system, prompt, search)
-                else:
-                    text, sources = await self._openai(name, client, model, system, prompt,
-                                                       search and can_search)
-                if text:
-                    if sources and require_search:
-                        text += "\n\nSources:\n" + "\n".join(f"• {t}: {u}" for t, u in sources[:3])
-                    return text
-            except Exception as exc:  # fall through to the next provider
-                log.warning("AI provider %s (%s) failed: %s", name, model, str(exc)[:300])
+        passes = [search] if require_search or not search else [True, False]
+        for use_search in passes:
+            for name, client, model, can_search in self.slots:
+                if (require_search or (use_search and len(passes) > 1)) and not can_search:
+                    continue
+                note = "" if use_search else (" Web search is unavailable right now: do not state "
+                                              "current prices, news or dates.")
+                try:
+                    text, sources = await self._call(name, client, model, system + note, prompt,
+                                                     use_search and can_search)
+                    if text:
+                        if sources and require_search:
+                            text += "\n\nSources:\n" + "\n".join(f"• {t}: {u}" for t, u in sources[:3])
+                        return text
+                except Exception as exc:  # fall through to the next provider
+                    log.warning("AI provider %s (%s, search=%s) failed: %s",
+                                name, model, use_search, str(exc)[:300])
         return ""
+
+    async def check(self) -> str:
+        if not self.slots:
+            return ("Koi AI key load nahi hui. Render me naam exactly GEMINI_API_KEY, "
+                    "OPENROUTER_API_KEY ya GROQ_API_KEY rakhein aur redeploy karein.")
+        lines = []
+        for name, client, model, can_search in self.slots:
+            for use_search in ([False, True] if can_search else [False]):
+                label = f"{name} | {model} | {'search' if use_search else 'chat'}"
+                try:
+                    await self._call(name, client, model, "Reply with one word.", "Say OK", use_search)
+                    lines.append(f"✅ {label}")
+                except Exception as exc:
+                    error = str(exc)
+                    for var, value in os.environ.items():  # never print keys
+                        if var.endswith(("_API_KEY", "_TOKEN")):
+                            for secret in csv(value):
+                                error = error.replace(secret, "***")
+                    lines.append(f"❌ {label}\n{error[:250]}")
+        return "\n\n".join(lines)
 
     async def _gemini(self, client, model, system, prompt, search):
         config = types.GenerateContentConfig(
@@ -146,7 +173,8 @@ class AI:
             body["tools"] = [{"type": "browser_search"}]
         r = await self.http.post(f"{base.rstrip('/')}/chat/completions", json=body,
                                  headers={"Authorization": f"Bearer {key}"})
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
         msg = r.json()["choices"][0]["message"]
         sources = [(c.get("title") or "link", c["url"]) for a in msg.get("annotations") or []
                    if (c := a.get("url_citation"))]
@@ -511,6 +539,12 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await say(context, f"🚨 {OWNER} {ADMIN}, is message ko check karein.", reply.message_id)
 
 
+async def aicheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        return
+    await say(context, await ai.check(), update.effective_message.message_id)
+
+
 # ---------------------------------------------------------------- scheduled digests
 async def digest(context: ContextTypes.DEFAULT_TYPE):
     if not chat_id:
@@ -577,6 +611,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("rules", rules_cmd, filters=new))
     app.add_handler(CommandHandler(["info", "links", "admin"], info_cmd, filters=new))
     app.add_handler(CommandHandler("report", report_cmd, filters=new))
+    app.add_handler(CommandHandler("aicheck", aicheck_cmd, filters=new))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, chat))
     app.add_error_handler(lambda u, c: _log_error(c))
