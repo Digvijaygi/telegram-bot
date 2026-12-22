@@ -10,7 +10,7 @@ import sys
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, time as dtime
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -50,6 +50,9 @@ MUTE_MINUTES = int(env("MUTE_MINUTES", "60"))
 COOLDOWN = int(env("AI_COOLDOWN_SECONDS", "10"))
 PRE_EVENT_HOURS = float(env("PRE_EVENT_HOURS", "6"))
 AI_PROVIDERS = csv(env("AI_PROVIDERS", "gemini,openrouter,groq,custom").lower())
+APPEAL_COOLDOWN_HOURS = int(env("APPEAL_COOLDOWN_HOURS", "24"))
+DDG_ENABLED = env("DDG_ENABLED", "1") == "1"
+DDG_MAX_RESULTS = int(env("DDG_MAX_RESULTS", "5"))
 
 # Official 2027 dates (BLS CPI releases; FOMC rate-decision days). Add later ones with EXTRA_EVENTS.
 CPI_DATES = ("2027-01-13 2027-02-11 2027-03-10 2027-04-13 2027-05-12 2027-06-10 "
@@ -77,6 +80,8 @@ OWNER_ID = int(env("OWNER_ID", "0"))  # optional; safer than username
 
 # ---------------------------------------------------------------- in-memory state (reset on restart)
 strikes: dict[int, int] = defaultdict(int)
+strike_reasons: dict[int, list[str]] = defaultdict(list)  # user_id -> [reason, ...]
+appeals: dict[int, dict] = {}  # user_id -> {"at": ts, "text": str, "name": str}
 usernames: dict[str, tuple[int, str]] = {}  # username -> (id, name), learned from messages
 history: dict[int, deque] = defaultdict(lambda: deque(maxlen=15))  # per chat
 DM_LIMIT = int(env("DM_DAILY_LIMIT", "30"))
@@ -85,6 +90,51 @@ GROUP_REPLY = env("GROUP_REPLY", "mention").lower()  # mention | all
 last_ai: dict[int, float] = {}
 admin_cache = {"at": float("-inf"), "members": {}}
 price_cache = {"at": float("-inf"), "text": ""}
+
+
+# ---------------------------------------------------------------- DuckDuckGo live search
+async def ddg_search(query: str, max_results: int = 5) -> list[tuple[str, str]]:
+    """DuckDuckGo se live search results laao. Returns [(title, url), ...]."""
+    if not DDG_ENABLED:
+        return []
+    results: list[tuple[str, str]] = []
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; TelegramBot/1.0)"}
+    try:
+        # 1) Instant Answer API (fast, structured, no key)
+        r = await httpx.AsyncClient(timeout=15).get(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
+            headers=headers)
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("AbstractText") and data.get("AbstractURL"):
+                results.append((data.get("Heading") or "DuckDuckGo", data["AbstractURL"]))
+            for topic in (data.get("RelatedTopics") or [])[:max_results]:
+                if isinstance(topic, dict) and topic.get("FirstURL"):
+                    results.append((topic.get("Text", "")[:80], topic["FirstURL"]))
+    except Exception as exc:
+        log.warning("DDG instant API failed: %s", str(exc)[:200])
+
+    # 2) HTML fallback agar instant API khali ho
+    if len(results) < 2:
+        try:
+            r = await httpx.AsyncClient(timeout=15, follow_redirects=True).get(
+                "https://html.duckduckgo.com/html/",
+                params={"q": query}, headers=headers)
+            if r.status_code == 200:
+                for m in re.finditer(
+                        r'result__a[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                        r.text, re.S):
+                    url, title = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
+                    if url.startswith("//duckduckgo.com/l/?uddg="):
+                        url = unquote(url.split("uddg=")[1].split("&")[0])
+                    if url.startswith("http") and (title, url) not in results:
+                        results.append((title[:80] or "link", url))
+                    if len(results) >= max_results:
+                        break
+        except Exception as exc:
+            log.warning("DDG HTML fallback failed: %s", str(exc)[:200])
+    return results[:max_results]
 
 
 # ---------------------------------------------------------------- AI providers
@@ -127,6 +177,8 @@ class AI:
     async def ask(self, system: str, prompt: str, search: bool = True, require_search: bool = False) -> str:
         passes = [search] if require_search or not search else [True, False]
         bad_clients, deadline = [], time.monotonic() + 75
+        ddg_done = False
+        ddg_results: list[tuple[str, str]] = []
         for use_search in passes:
             for name, client, model, can_search in self.slots:
                 if (require_search or (use_search and len(passes) > 1)) and not can_search:
@@ -137,12 +189,22 @@ class AI:
                     return ""
                 note = "" if use_search else (" Web search is unavailable right now: do not state "
                                               "current prices, news or dates.")
+                ddg_context = ""
+                if use_search and DDG_ENABLED and not ddg_done:
+                    ddg_results = await ddg_search(prompt[:200], DDG_MAX_RESULTS)
+                    ddg_done = True
+                    if ddg_results:
+                        ddg_context = ("\n\nWEB SEARCH RESULTS (DuckDuckGo, live):\n" +
+                                       "\n".join(f"- {t}: {u}" for t, u in ddg_results))
                 try:
-                    text, sources = await self._call(name, client, model, system + note, prompt,
-                                                     use_search and can_search)
+                    text, sources = await self._call(name, client, model, system + note,
+                                                     prompt + ddg_context, use_search and can_search)
                     if text:
-                        if sources and require_search:
-                            text += "\n\nSources:\n" + "\n".join(f"• {t}: {u}" for t, u in sources[:3])
+                        all_sources = list(sources or [])
+                        if ddg_context and not all_sources:
+                            all_sources = ddg_results
+                        if all_sources:
+                            text += "\n\nSources:\n" + "\n".join(f"• {t}: {u}" for t, u in all_sources[:3])
                         return text
                 except Exception as exc:  # fall through to the next provider
                     self.last_error = f"{name}: {exc}"
@@ -170,6 +232,12 @@ class AI:
             return ("Koi AI key load nahi hui. Render me naam exactly GEMINI_API_KEY, "
                     "OPENROUTER_API_KEY ya GROQ_API_KEY rakhein aur redeploy karein.")
         lines = []
+        if DDG_ENABLED:
+            try:
+                res = await ddg_search("test query", 2)
+                lines.append(f"✅ duckduckgo | {'search' if res else 'reachable but no results'}")
+            except Exception as exc:
+                lines.append(f"❌ duckduckgo\n{str(exc)[:200]}")
         for name, client, model, can_search in self.slots:
             for use_search in ([False, True] if can_search else [False]):
                 label = f"{name} | {model} | {'search' if use_search else 'chat'}"
@@ -302,6 +370,7 @@ def links_in(msg) -> list[str]:
 
 async def add_strike(context, user_id: int, name: str, reason: str):
     strikes[user_id] += 1
+    strike_reasons[user_id].append(f"{datetime.now(TZ):%d %b %H:%M} — {reason}")
     count = strikes[user_id]
     if count < MAX_STRIKES:
         await say(context, f"⚠️ {name}: {reason}. Strike {count}/{MAX_STRIKES}.")
@@ -316,6 +385,7 @@ async def add_strike(context, user_id: int, name: str, reason: str):
                 chat_id, user_id, ChatPermissions.no_permissions(), until_date=until)
             done = f"{MUTE_MINUTES} min mute"
         strikes.pop(user_id, None)
+        strike_reasons.pop(user_id, None)
         await say(context, f"🚫 {name}: {reason}. {MAX_STRIKES} strikes, {done}.")
     except TelegramError as exc:
         await say(context, f"Action fail hua ({exc.message}). Bot ko admin rights dijiye.")
@@ -418,6 +488,8 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "unban":
             await bot.unban_chat_member(chat_id, uid, only_if_banned=True)
             strikes.pop(uid, None)
+            strike_reasons.pop(uid, None)
+            appeals.pop(uid, None)
             await say(context, f"✅ {name} unban ho gaya, strikes reset.")
         elif action == "mute":  # /mute 30m | 2h | 1d
             m = re.fullmatch(r"(\d+)([mhd]?)", rest[0].lower()) if rest else None
@@ -434,6 +506,27 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await add_strike(context, uid, name, " ".join(rest) or "admin warning")
     except TelegramError as exc:
         await msg.reply_text(f"Nahi ho paya: {exc.message}")
+
+
+async def appeal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Banned user DM me /appeal <reason> bhej sakta hai."""
+    msg, user = update.effective_message, update.effective_user
+    if update.effective_chat.type != "private":
+        return await msg.reply_text("Appeal sirf bot ke DM me karein.")
+    reason = " ".join(context.args).strip()
+    if not reason:
+        return await msg.reply_text("Aise likhein: /appeal <aapka reason>")
+    last = appeals.get(user.id)
+    if last and time.monotonic() - last["at"] < APPEAL_COOLDOWN_HOURS * 3600:
+        wait = APPEAL_COOLDOWN_HOURS * 3600 - (time.monotonic() - last["at"])
+        return await msg.reply_text(f"Appeal already bhej chuke ho. {int(wait // 3600)}h baad try karein.")
+    appeals[user.id] = {"at": time.monotonic(), "text": reason[:500], "name": user.full_name}
+    await msg.reply_text("✅ Appeal bhej di gayi. Admin review karega.")
+    if chat_id:
+        await say(context,
+                  f"📨 Appeal from {user.full_name} (ID: {user.id})\n"
+                  f"Reason: {reason[:500]}\n\n"
+                  f"Action: /unban {user.id}  ya  /mute {user.id} 1m")
 
 
 # ---------------------------------------------------------------- AI chat, search, price
@@ -532,17 +625,22 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/ask sawal | /search query | /price | /me\n"
         "/rules | /info | /report (message par reply karke)\n"
         "Ya mujhe @mention / reply karein.\n"
-        "Admins: /warn /mute 30m /unmute /ban /unban")
+        "Admins: /warn /mute 30m /unmute /ban /unban\n"
+        "Banned users: bot DM me /appeal <reason>")
 
 
 async def me_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.effective_message
     if msg.sender_chat:
         return await msg.reply_text("Aap anonymous / channel ke naam se likh rahe hain.")
+    reasons = strike_reasons.get(user.id, [])
+    reason_text = ("\n".join(f"  • {r}" for r in reasons[-3:]) if reasons else "  (koi nahi)")
     await msg.reply_text(
         f"Name: {user.full_name}\nUsername: @{user.username or '-'}\nID: {user.id}\n"
         f"Admin: {'haan' if await is_admin(update, context) else 'nahi'}\n"
-        f"Role: {role_of((await admins(context)).get(user.id))}\nStrikes: {strikes.get(user.id, 0)}/{MAX_STRIKES}")
+        f"Role: {role_of((await admins(context)).get(user.id))}\n"
+        f"Strikes: {strikes.get(user.id, 0)}/{MAX_STRIKES}\n"
+        f"Last strike reasons:\n{reason_text}")
 
 
 # ---------------------------------------------------------------- group features
@@ -660,6 +758,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler(["info", "links", "admin"], info_cmd, filters=new))
     app.add_handler(CommandHandler("report", report_cmd, filters=group))
     app.add_handler(CommandHandler("aicheck", aicheck_cmd, filters=new))
+    app.add_handler(CommandHandler("appeal", appeal_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS & group, welcome))
     app.add_handler(MessageHandler(new & (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, chat))
     app.add_error_handler(lambda u, c: _log_error(c))
